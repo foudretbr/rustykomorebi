@@ -8,9 +8,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject,
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, ReleaseMutex, ResetEvent, SetEvent,
+    WaitForSingleObject,
 };
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::core::PCWSTR;
@@ -66,19 +67,32 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
-    // Single instance: if already running, replace it cleanly so updates / re-opens work seamlessly.
+    // Single instance: acquire mutex ownership, signaling any running instance and waiting for it to finish
+    // unsubscribing its Komorebi pipe and release the mutex BEFORE we create/reset the quit event.
     let mname = wide_null(MUTEX_NAME);
     let mutex: HANDLE = match unsafe { CreateMutexW(None, false, PCWSTR(mname.as_ptr())) } {
         Ok(h) => h,
         Err(_) => return,
     };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+    let acquired = unsafe { WaitForSingleObject(mutex, 0) };
+    if acquired == WAIT_TIMEOUT {
         signal_existing_quit();
-        std::thread::sleep(Duration::from_millis(250));
+        let waited = unsafe { WaitForSingleObject(mutex, 5000) };
+        if waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED {
+            unsafe {
+                let _ = CloseHandle(mutex);
+            }
+            return;
+        }
     }
 
     let qname = wide_null(QUIT_EVENT_NAME);
     let quit_ev = unsafe { CreateEventW(None, true, false, PCWSTR(qname.as_ptr())) }.ok();
+    if let Some(ev) = quit_ev {
+        unsafe {
+            let _ = ResetEvent(ev);
+        }
+    }
 
     let look_path = look::find_look_path();
     let initial_look = look::Look::load(look_path.as_deref(), theme_arg.as_deref(), lang_arg.as_deref());
@@ -137,6 +151,7 @@ fn main() {
         }
     }
     unsafe {
+        let _ = ReleaseMutex(mutex);
         let _ = CloseHandle(mutex);
     }
 }

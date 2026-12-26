@@ -1,6 +1,6 @@
 [package]
 name = "rustykomorebi"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Komorebi workspace pills add-on for rustyfiles with HyperGlass and look.json support"

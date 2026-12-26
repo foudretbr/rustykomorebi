@@ -22,6 +22,18 @@ impl Rgba {
         (self.r as u32) | ((self.g as u32) << 8) | ((self.b as u32) << 16)
     }
 
+    /// Alpha-blends `self` over an opaque background `bg` so GDI `COLORREF` preserves transparency.
+    pub const fn blend_over(self, bg: Rgba) -> Rgba {
+        let a = self.a as u32;
+        let inv = 255 - a;
+        Rgba::new(
+            ((self.r as u32 * a + bg.r as u32 * inv + 127) / 255) as u8,
+            ((self.g as u32 * a + bg.g as u32 * inv + 127) / 255) as u8,
+            ((self.b as u32 * a + bg.b as u32 * inv + 127) / 255) as u8,
+            255,
+        )
+    }
+
     pub fn parse_hex(s: &str) -> Option<Self> {
         let hex = s.trim().strip_prefix('#')?;
         let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
@@ -262,6 +274,18 @@ mod tests {
         assert_eq!(Rgba::parse_hex("#29F7FF"), Some(Rgba::new(0x29, 0xF7, 0xFF, 0xFF)));
         assert_eq!(Rgba::parse_hex("#20202066"), Some(Rgba::new(0x20, 0x20, 0x20, 0x66)));
         assert_eq!(Rgba::parse_hex("bad"), None);
+    }
+
+    #[test]
+    fn blends_translucent_colors_over_background() {
+        let dark_bg = Rgba::new(0x18, 0x18, 0x1B, 0xFF);
+        let occupied = Rgba::new(0xFF, 0xFF, 0xFF, 0x16).blend_over(dark_bg);
+        assert!(occupied.r < 0x40 && occupied.g < 0x40 && occupied.b < 0x40, "dark occupied pill must stay dark, got {occupied:?}");
+        assert!(occupied.r > dark_bg.r, "dark occupied pill should be slightly lighter than bg");
+
+        let light_bg = Rgba::new(0xF6, 0xF6, 0xF8, 0xFF);
+        let hover = Rgba::new(0x00, 0x00, 0x00, 0x14).blend_over(light_bg);
+        assert!(hover.r > 0xD0 && hover.r < light_bg.r, "light hover pill should be slightly darker than bg, got {hover:?}");
     }
 
     #[test]

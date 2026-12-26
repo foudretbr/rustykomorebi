@@ -22,12 +22,13 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetCursorPos, GetMessageW, GetWindowRect, HWND_TOPMOST, IDC_HAND, LoadCursorW, MA_NOACTIVATE,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, HWND_TOPMOST,
+    IDC_HAND, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SetTimer, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -118,6 +119,7 @@ struct BarWindow {
     hit_rects: Vec<PillRect>,
     hover_idx: Option<usize>,
     glass_attached: bool,
+    hidden_fullscreen: bool,
     dragging: bool,
     drag_moved: bool,
     drag_start_cursor: (i32, i32),
@@ -223,12 +225,14 @@ pub fn run_message_loop() {
             st.controller_hwnd = ctrl.0 as isize;
             apply_global_glass_look(&st.look);
         }
+        let _ = SetTimer(Some(ctrl), 1, 500, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        let _ = KillTimer(Some(ctrl), 1);
 
         // Clean up all HyperGlass attachments & bar windows on exit.
         let hwnds: Vec<isize> = STATE
@@ -372,6 +376,45 @@ fn compute_bar_layout(pills: &[WorkspacePill], scale: f32, text_pct: u32) -> (i3
     (total_w, h, rects)
 }
 
+fn is_monitor_fullscreen(mon_left: i32, mon_top: i32, mon_right: i32, mon_bottom: i32, bar_hwnd: HWND) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || fg == bar_hwnd {
+            return false;
+        }
+        let mut cls_buf = [0u16; 64];
+        let len = GetClassNameW(fg, &mut cls_buf) as usize;
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..len]);
+            if matches!(
+                cls.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | CLASS_NAME
+            ) {
+                return false;
+            }
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(fg, &mut rc).is_err() {
+            return false;
+        }
+        rc.left <= mon_left && rc.top <= mon_top && rc.right >= mon_right && rc.bottom >= mon_bottom
+    }
+}
+
+fn sync_fullscreen_visibility() {
+    let Ok(mut st) = STATE.lock() else { return };
+    for bar in st.bars.values_mut() {
+        let bar_hwnd = HWND(bar.hwnd as *mut _);
+        let fs = is_monitor_fullscreen(bar.mon_left, bar.mon_top, bar.mon_right, bar.mon_bottom, bar_hwnd);
+        if fs != bar.hidden_fullscreen {
+            bar.hidden_fullscreen = fs;
+            unsafe {
+                let _ = ShowWindow(bar_hwnd, if fs { SW_HIDE } else { SW_SHOWNOACTIVATE });
+            }
+        }
+    }
+}
+
 fn sync_bars() {
     let Ok(mut st) = STATE.lock() else { return };
     let look = st.look.clone();
@@ -427,6 +470,7 @@ fn sync_bars() {
                 hit_rects: Vec::new(),
                 hover_idx: None,
                 glass_attached: false,
+                hidden_fullscreen: false,
                 dragging: false,
                 drag_moved: false,
                 drag_start_cursor: (0, 0),
@@ -458,13 +502,18 @@ fn sync_bars() {
             (mon.left + margin, y)
         };
 
+        let fs = is_monitor_fullscreen(mon.left, mon.top, mon.right, mon.bottom, bar_hwnd);
+        bar.hidden_fullscreen = fs;
         unsafe {
-            let _ = SetWindowPos(bar_hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            let _ = ShowWindow(bar_hwnd, SW_SHOWNOACTIVATE);
+            let flags = if fs { SWP_NOACTIVATE } else { SWP_NOACTIVATE | SWP_SHOWWINDOW };
+            let _ = SetWindowPos(bar_hwnd, Some(HWND_TOPMOST), x, y, w, h, flags);
+            let _ = ShowWindow(bar_hwnd, if fs { SW_HIDE } else { SW_SHOWNOACTIVATE });
         }
         apply_window_material(bar_hwnd, &look, w, h, &mut bar.glass_attached);
-        unsafe {
-            let _ = InvalidateRect(Some(bar_hwnd), None, true);
+        if !fs {
+            unsafe {
+                let _ = InvalidateRect(Some(bar_hwnd), None, true);
+            }
         }
     }
 }
@@ -513,10 +562,18 @@ fn paint_bar(hwnd: HWND) {
         let h = rc.bottom - rc.top;
 
         // Background wash over HyperGlass / Acrylic / Solid.
+        // Pre-blend translucent colors over an opaque base because GDI COLORREF ignores alpha.
+        let base_surface = if look.black {
+            Rgba::new(0, 0, 0, 255)
+        } else if look.dark {
+            Rgba::new(0x14, 0x14, 0x18, 255)
+        } else {
+            Rgba::new(0xF0, 0xF0, 0xF4, 255)
+        };
         let bg_color = if look.black {
             Rgba::new(0, 0, 0, 255)
         } else {
-            look.window_bg
+            look.window_bg.blend_over(base_surface)
         };
         let bg_brush = CreateSolidBrush(COLORREF(bg_color.colorref()));
         let bg_rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, h, h);
@@ -524,8 +581,9 @@ fn paint_bar(hwnd: HWND) {
         let _ = DeleteObject(bg_rgn.into());
         let _ = DeleteObject(bg_brush.into());
 
-        // Subtle outer border.
-        let border_pen = CreatePen(PS_SOLID, 1, COLORREF(look.border.colorref()));
+        // Subtle outer border (pre-blended over bg_color).
+        let border_col = look.border.blend_over(bg_color);
+        let border_pen = CreatePen(PS_SOLID, 1, COLORREF(border_col.colorref()));
         let old_pen = SelectObject(hdc, border_pen.into());
         let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
         let _ = RoundRect(hdc, 0, 0, w, h, h, h);
@@ -559,15 +617,17 @@ fn paint_bar(hwnd: HWND) {
         for (i, (pill, &(l, t, r, b))) in pills.iter().zip(rects.iter()).enumerate() {
             let hovered = hover_idx == Some(i);
             let pill_bg = if pill.focused {
-                Some(look.accent)
+                Some(look.accent.blend_over(bg_color))
             } else if hovered {
-                Some(look.hover)
+                Some(look.hover.blend_over(bg_color))
             } else if pill.has_windows {
-                Some(if look.dark { Rgba::new(0xFF, 0xFF, 0xFF, 0x16) } else { Rgba::new(0x00, 0x00, 0x00, 0x10) })
+                let raw = if look.dark { Rgba::new(0xFF, 0xFF, 0xFF, 0x1C) } else { Rgba::new(0x00, 0x00, 0x00, 0x14) };
+                Some(raw.blend_over(bg_color))
             } else {
                 None
             };
 
+            let effective_bg = pill_bg.unwrap_or(bg_color);
             if let Some(col) = pill_bg {
                 let br = CreateSolidBrush(COLORREF(col.colorref()));
                 let prgn = CreateRoundRectRgn(l, t, r + 1, b + 1, 12, 12);
@@ -577,11 +637,11 @@ fn paint_bar(hwnd: HWND) {
             }
 
             let txt_col = if pill.focused {
-                look.accent_text
+                look.accent_text.blend_over(effective_bg)
             } else if pill.has_windows || hovered {
-                look.text
+                look.text.blend_over(effective_bg)
             } else {
-                look.text_secondary
+                look.text_secondary.blend_over(effective_bg)
             };
             let _ = SetTextColor(hdc, COLORREF(txt_col.colorref()));
             let mut label: Vec<u16> = pill.name.encode_utf16().collect();
@@ -662,6 +722,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_QUIT_APP => {
             unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            sync_fullscreen_visibility();
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
