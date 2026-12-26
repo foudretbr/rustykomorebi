@@ -108,7 +108,7 @@ struct PillRect {
 }
 
 struct BarWindow {
-    hwnd: HWND,
+    hwnd: isize,
     monitor_key: String,
     mon_left: i32,
     mon_top: i32,
@@ -231,13 +231,13 @@ pub fn run_message_loop() {
         }
 
         // Clean up all HyperGlass attachments & bar windows on exit.
-        let hwnds: Vec<HWND> = STATE
+        let hwnds: Vec<isize> = STATE
             .lock()
             .map(|mut st| st.bars.drain().map(|(_, b)| b.hwnd).collect())
             .unwrap_or_default();
         for h in hwnds {
-            rf_glass::detach(h.0 as isize);
-            let _ = DestroyWindow(h);
+            rf_glass::detach(h);
+            let _ = DestroyWindow(HWND(h as *mut _));
         }
         if !ctrl.0.is_null() {
             let _ = DestroyWindow(ctrl);
@@ -383,9 +383,9 @@ fn sync_bars() {
     let stale: Vec<String> = st.bars.keys().filter(|k| !active_keys.contains(k)).cloned().collect();
     for key in stale {
         if let Some(bar) = st.bars.remove(&key) {
-            rf_glass::detach(bar.hwnd.0 as isize);
+            rf_glass::detach(bar.hwnd);
             unsafe {
-                let _ = DestroyWindow(bar.hwnd);
+                let _ = DestroyWindow(HWND(bar.hwnd as *mut _));
             }
         }
     }
@@ -417,7 +417,7 @@ fn sync_bars() {
                 .unwrap_or_default()
             };
             BarWindow {
-                hwnd,
+                hwnd: hwnd.0 as isize,
                 monitor_key: key.clone(),
                 mon_left: mon.left,
                 mon_top: mon.top,
@@ -440,7 +440,8 @@ fn sync_bars() {
         bar.mon_bottom = mon.bottom;
         bar.pills = mon.pills.clone();
 
-        let scale = dpi_scale(bar.hwnd);
+        let bar_hwnd = HWND(bar.hwnd as *mut _);
+        let scale = dpi_scale(bar_hwnd);
         let (w, h, rects) = compute_bar_layout(&bar.pills, scale, look.text_percent);
         bar.hit_rects = rects;
 
@@ -458,12 +459,12 @@ fn sync_bars() {
         };
 
         unsafe {
-            let _ = SetWindowPos(bar.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            let _ = ShowWindow(bar.hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(bar_hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let _ = ShowWindow(bar_hwnd, SW_SHOWNOACTIVATE);
         }
-        apply_window_material(bar.hwnd, &look, w, h, &mut bar.glass_attached);
+        apply_window_material(bar_hwnd, &look, w, h, &mut bar.glass_attached);
         unsafe {
-            let _ = InvalidateRect(Some(bar.hwnd), None, true);
+            let _ = InvalidateRect(Some(bar_hwnd), None, true);
         }
     }
 }
@@ -473,15 +474,16 @@ fn sync_look() {
     let look = st.look.clone();
     apply_global_glass_look(&look);
     for bar in st.bars.values_mut() {
+        let bar_hwnd = HWND(bar.hwnd as *mut _);
         let mut rc = RECT::default();
         unsafe {
-            let _ = GetClientRect(bar.hwnd, &mut rc);
+            let _ = GetClientRect(bar_hwnd, &mut rc);
         }
         let w = (rc.right - rc.left).max(1);
         let h = (rc.bottom - rc.top).max(1);
-        apply_window_material(bar.hwnd, &look, w, h, &mut bar.glass_attached);
+        apply_window_material(bar_hwnd, &look, w, h, &mut bar.glass_attached);
         unsafe {
-            let _ = InvalidateRect(Some(bar.hwnd), None, true);
+            let _ = InvalidateRect(Some(bar_hwnd), None, true);
         }
     }
 }
@@ -497,7 +499,7 @@ fn monitor_key(mon: &MonitorState) -> String {
 fn paint_bar(hwnd: HWND) {
     let (look, pills, rects, hover_idx) = {
         let Ok(st) = STATE.lock() else { return };
-        let Some(bar) = st.bars.values().find(|b| b.hwnd == hwnd) else { return };
+        let Some(bar) = st.bars.values().find(|b| b.hwnd == hwnd.0 as isize) else { return };
         let rects: Vec<(i32, i32, i32, i32)> = bar.hit_rects.iter().map(|r| (r.left, r.top, r.right, r.bottom)).collect();
         (st.look.clone(), bar.pills.clone(), rects, bar.hover_idx)
     };
@@ -544,10 +546,10 @@ fn paint_bar(hwnd: HWND) {
             0,
             0,
             0,
-            0,
-            0,
-            0,
-            5, // CLEARTYPE_QUALITY
+            windows::Win32::Graphics::Gdi::FONT_CHARSET(0),
+            windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
+            windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
+            windows::Win32::Graphics::Gdi::FONT_QUALITY(5), // CLEARTYPE_QUALITY
             0,
             PCWSTR(font_w.as_ptr()),
         );
@@ -685,7 +687,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 SetCapture(hwnd);
             }
             if let Ok(mut st) = STATE.lock()
-                && let Some(bar) = st.bars.values_mut().find(|b| b.hwnd == hwnd)
+                && let Some(bar) = st.bars.values_mut().find(|b| b.hwnd == hwnd.0 as isize)
             {
                 bar.dragging = true;
                 bar.drag_moved = false;
@@ -700,7 +702,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let mut move_to = None;
             let mut repaint = false;
             if let Ok(mut st) = STATE.lock()
-                && let Some(bar) = st.bars.values_mut().find(|b| b.hwnd == hwnd)
+                && let Some(bar) = st.bars.values_mut().find(|b| b.hwnd == hwnd.0 as isize)
             {
                 if bar.dragging {
                     let mut pt = POINT::default();
@@ -737,7 +739,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let mut clicked = None;
             let mut save_pos = None;
             if let Ok(mut st) = STATE.lock() {
-                if let Some(bar) = st.bars.values_mut().find(|b| b.hwnd == hwnd) {
+                if let Some(bar) = st.bars.values_mut().find(|b| b.hwnd == hwnd.0 as isize) {
                     let was_drag = bar.dragging && bar.drag_moved;
                     bar.dragging = false;
                     bar.drag_moved = false;
