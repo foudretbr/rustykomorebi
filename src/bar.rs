@@ -9,12 +9,12 @@ use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POI
 use windows::Win32::Graphics::Dwm::{
     DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWM_SYSTEMBACKDROP_TYPE, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE,
-    DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND,
+    DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWCP_DONOTROUND,
     DwmEnableBlurBehindWindow, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRgn, GetStockObject, InvalidateRect, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject,
+    FillRect, FillRgn, GetStockObject, InvalidateRect, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject,
     SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -23,12 +23,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, HWND_TOPMOST,
-    IDC_HAND, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetTimer, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    IDC_HAND, KillTimer, LWA_ALPHA, LWA_COLORKEY, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -110,6 +111,7 @@ struct PillRect {
 
 struct BarWindow {
     hwnd: isize,
+    glass_hwnd: isize,
     monitor_key: String,
     mon_left: i32,
     mon_top: i32,
@@ -235,13 +237,14 @@ pub fn run_message_loop() {
         let _ = KillTimer(Some(ctrl), 1);
 
         // Clean up all HyperGlass attachments & bar windows on exit.
-        let hwnds: Vec<isize> = STATE
+        let hwnds: Vec<(isize, isize)> = STATE
             .lock()
-            .map(|mut st| st.bars.drain().map(|(_, b)| b.hwnd).collect())
+            .map(|mut st| st.bars.drain().map(|(_, b)| (b.hwnd, b.glass_hwnd)).collect())
             .unwrap_or_default();
-        for h in hwnds {
-            rf_glass::detach(h);
-            let _ = DestroyWindow(HWND(h as *mut _));
+        for (fg, bg) in hwnds {
+            rf_glass::detach(bg);
+            let _ = DestroyWindow(HWND(fg as *mut _));
+            let _ = DestroyWindow(HWND(bg as *mut _));
         }
         if !ctrl.0.is_null() {
             let _ = DestroyWindow(ctrl);
@@ -261,23 +264,27 @@ fn apply_global_glass_look(look: &Look) {
     );
 }
 
-fn apply_window_material(hwnd: HWND, look: &Look, w: i32, h: i32, was_glass: &mut bool) {
-    let raw = hwnd.0 as isize;
+const CHROMA_KEY: u32 = 0x00030201; // RGB(1, 2, 3) transparent color key for the foreground pill layer.
+
+fn apply_window_material(fg_hwnd: HWND, glass_hwnd: HWND, look: &Look, w: i32, h: i32, was_glass: &mut bool) {
+    let raw_glass = glass_hwnd.0 as isize;
     let dark_val: u32 = if look.dark { 1 } else { 0 };
+    let no_round = DWMWCP_DONOTROUND;
     unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            std::ptr::from_ref(&dark_val).cast(),
-            std::mem::size_of::<u32>() as u32,
-        );
-        let corner = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            std::ptr::from_ref(&corner).cast(),
-            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        );
+        for target in [fg_hwnd, glass_hwnd] {
+            let _ = DwmSetWindowAttribute(
+                target,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                std::ptr::from_ref(&dark_val).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                target,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                std::ptr::from_ref(&no_round).cast(),
+                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
+        }
     }
 
     let radius = (h as f32 / 2.0).min(22.0);
@@ -291,25 +298,33 @@ fn apply_window_material(hwnd: HWND, look: &Look, w: i32, h: i32, was_glass: &mu
             notch_ear: None,
         };
         if !*was_glass {
-            let ok = rf_glass::attach_with(raw, opts);
+            let ok = rf_glass::attach_with(raw_glass, opts);
             *was_glass = ok;
             if !ok {
-                apply_dwm_fallback(hwnd, Material::Acrylic);
+                apply_dwm_fallback(glass_hwnd, Material::Acrylic);
             }
         } else {
-            rf_glass::set_options(raw, opts);
+            rf_glass::set_options(raw_glass, opts);
         }
     } else {
         if *was_glass {
-            rf_glass::detach(raw);
+            rf_glass::detach(raw_glass);
             *was_glass = false;
         }
-        apply_dwm_fallback(hwnd, look.material);
+        apply_dwm_fallback(glass_hwnd, look.material);
     }
 
+    // Foreground layered surface: chroma-keyed outside the pill, translucent over HyperGlass so live blur shines through.
+    let surface_alpha: u8 = if look.black || look.material == Material::Solid {
+        255
+    } else {
+        let s = (look.glass.surface / 100.0).clamp(0.0, 1.0);
+        (175.0 + s * 60.0).round() as u8
+    };
     unsafe {
+        let _ = SetLayeredWindowAttributes(fg_hwnd, COLORREF(CHROMA_KEY), surface_alpha, LWA_COLORKEY | LWA_ALPHA);
         let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, h, h);
-        let _ = SetWindowRgn(hwnd, Some(rgn), true);
+        let _ = SetWindowRgn(glass_hwnd, Some(rgn), true);
     }
 }
 
@@ -405,11 +420,14 @@ fn sync_fullscreen_visibility() {
     let Ok(mut st) = STATE.lock() else { return };
     for bar in st.bars.values_mut() {
         let bar_hwnd = HWND(bar.hwnd as *mut _);
+        let glass_hwnd = HWND(bar.glass_hwnd as *mut _);
         let fs = is_monitor_fullscreen(bar.mon_left, bar.mon_top, bar.mon_right, bar.mon_bottom, bar_hwnd);
         if fs != bar.hidden_fullscreen {
             bar.hidden_fullscreen = fs;
             unsafe {
-                let _ = ShowWindow(bar_hwnd, if fs { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                let cmd = if fs { SW_HIDE } else { SW_SHOWNOACTIVATE };
+                let _ = ShowWindow(glass_hwnd, cmd);
+                let _ = ShowWindow(bar_hwnd, cmd);
             }
         }
     }
@@ -426,9 +444,10 @@ fn sync_bars() {
     let stale: Vec<String> = st.bars.keys().filter(|k| !active_keys.contains(k)).cloned().collect();
     for key in stale {
         if let Some(bar) = st.bars.remove(&key) {
-            rf_glass::detach(bar.hwnd);
+            rf_glass::detach(bar.glass_hwnd);
             unsafe {
                 let _ = DestroyWindow(HWND(bar.hwnd as *mut _));
+                let _ = DestroyWindow(HWND(bar.glass_hwnd as *mut _));
             }
         }
     }
@@ -442,9 +461,9 @@ fn sync_bars() {
         }
         let key = monitor_key(mon);
         let bar = st.bars.entry(key.clone()).or_insert_with(|| {
-            let hwnd = unsafe {
+            let glass_hwnd = unsafe {
                 CreateWindowExW(
-                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
                     PCWSTR(cls.as_ptr()),
                     PCWSTR::null(),
                     WS_POPUP,
@@ -459,8 +478,26 @@ fn sync_bars() {
                 )
                 .unwrap_or_default()
             };
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                    PCWSTR(cls.as_ptr()),
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    mon.left + EDGE_MARGIN,
+                    mon.top + EDGE_MARGIN,
+                    120,
+                    BAR_H,
+                    Some(glass_hwnd),
+                    None,
+                    Some(hinst),
+                    None,
+                )
+                .unwrap_or_default()
+            };
             BarWindow {
                 hwnd: hwnd.0 as isize,
+                glass_hwnd: glass_hwnd.0 as isize,
                 monitor_key: key.clone(),
                 mon_left: mon.left,
                 mon_top: mon.top,
@@ -485,6 +522,7 @@ fn sync_bars() {
         bar.pills = mon.pills.clone();
 
         let bar_hwnd = HWND(bar.hwnd as *mut _);
+        let glass_hwnd = HWND(bar.glass_hwnd as *mut _);
         let scale = dpi_scale(bar_hwnd);
         let (w, h, rects) = compute_bar_layout(&bar.pills, scale, look.text_percent);
         bar.hit_rects = rects;
@@ -506,10 +544,13 @@ fn sync_bars() {
         bar.hidden_fullscreen = fs;
         unsafe {
             let flags = if fs { SWP_NOACTIVATE } else { SWP_NOACTIVATE | SWP_SHOWWINDOW };
+            let _ = SetWindowPos(glass_hwnd, Some(HWND_TOPMOST), x, y, w, h, flags);
             let _ = SetWindowPos(bar_hwnd, Some(HWND_TOPMOST), x, y, w, h, flags);
-            let _ = ShowWindow(bar_hwnd, if fs { SW_HIDE } else { SW_SHOWNOACTIVATE });
+            let cmd = if fs { SW_HIDE } else { SW_SHOWNOACTIVATE };
+            let _ = ShowWindow(glass_hwnd, cmd);
+            let _ = ShowWindow(bar_hwnd, cmd);
         }
-        apply_window_material(bar_hwnd, &look, w, h, &mut bar.glass_attached);
+        apply_window_material(bar_hwnd, glass_hwnd, &look, w, h, &mut bar.glass_attached);
         if !fs {
             unsafe {
                 let _ = InvalidateRect(Some(bar_hwnd), None, true);
@@ -524,13 +565,14 @@ fn sync_look() {
     apply_global_glass_look(&look);
     for bar in st.bars.values_mut() {
         let bar_hwnd = HWND(bar.hwnd as *mut _);
+        let glass_hwnd = HWND(bar.glass_hwnd as *mut _);
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(bar_hwnd, &mut rc);
         }
         let w = (rc.right - rc.left).max(1);
         let h = (rc.bottom - rc.top).max(1);
-        apply_window_material(bar_hwnd, &look, w, h, &mut bar.glass_attached);
+        apply_window_material(bar_hwnd, glass_hwnd, &look, w, h, &mut bar.glass_attached);
         unsafe {
             let _ = InvalidateRect(Some(bar_hwnd), None, true);
         }
@@ -560,6 +602,11 @@ fn paint_bar(hwnd: HWND) {
         let _ = GetClientRect(hwnd, &mut rc);
         let w = rc.right - rc.left;
         let h = rc.bottom - rc.top;
+
+        // Fill outside the pill with the transparent chroma key so the rounded capsule has zero corner artifacts.
+        let key_brush = CreateSolidBrush(COLORREF(CHROMA_KEY));
+        let _ = FillRect(hdc, &rc, key_brush);
+        let _ = DeleteObject(key_brush.into());
 
         // Background wash over HyperGlass / Acrylic / Solid.
         // Pre-blend translucent colors over an opaque base because GDI COLORREF ignores alpha.
@@ -786,7 +833,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
             }
             if let Some((nx, ny)) = move_to {
+                let glass_h = STATE.lock().ok().and_then(|st| st.bars.values().find(|b| b.hwnd == hwnd.0 as isize).map(|b| b.glass_hwnd));
                 unsafe {
+                    if let Some(gh) = glass_h {
+                        let _ = SetWindowPos(HWND(gh as *mut _), Some(HWND_TOPMOST), nx, ny, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
+                    }
                     let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), nx, ny, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
                 }
             } else if repaint {
